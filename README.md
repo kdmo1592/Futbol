@@ -11,17 +11,24 @@ Web: https://kdmo1592.github.io/Futbol/
 - **Tu diario y tus apuestas** se guardan en tu iPhone, no en internet. Haz copia con
   📝 Diario → Exportar de vez en cuando.
 
-Ligas: LaLiga, LaLiga 2, Premier League, Bundesliga, Serie A, Ligue 1 y Allsvenskan (Suecia).
+## Ligas
+
+| Con todas las métricas (si la fuente las publica) | Solo resultados, goles y cuotas 1X2 |
+|---|---|
+| LaLiga, LaLiga 2, Premier, Championship, League One, League Two, National League, las cuatro de Escocia, Bundesliga y 2. Bundesliga, Serie A y B, Ligue 1 y 2, Países Bajos, Bélgica, Portugal, Turquía, Grecia | Suecia, Noruega, Dinamarca, Finlandia, Irlanda, Polonia, Rumanía, Austria, Suiza |
+
+La app mira si cada liga tiene córners, tarjetas y tiros. Donde no los hay, lo dice en vez de inventarlos.
 
 ## Pestañas
 
 | Pestaña | Para qué |
 |---|---|
-| 📅 Jornada | Próximos partidos y las selecciones más probables. Toca un partido para abrir su informe. |
-| 📋 Informe | El asesor de cada partido: resumen, probabilidad y **cuota mínima** de cada mercado (resultado, goles, ambos marcan, córners, tarjetas), factores, lista de comprobaciones y tu apuesta (simple o combinada) con importe recomendado según tu presupuesto. |
-| 🔍 Detalle | Nuestras estimaciones comparadas entre sí y con el mercado, marcadores, forma y cara a cara. |
-| 🎛️ Lab | Mueve los goles esperados a mano (por ejemplo, por una baja) y mira cómo cambian las cuotas justas. |
-| 🏆 Liga | Clasificación y mapa de fuerzas. |
+| 📅 Jornada | Próximos partidos (hora de España) y las selecciones más probables. Busca un equipo, guarda tus ligas y ordena por goles, córners, tarjetas… Toca un partido para abrir su informe. |
+| ⚽ Partido → Informe | El asesor de cada partido: resumen, probabilidad y **cuota mínima** de cada mercado (resultado, goles, ambos marcan, córners, tarjetas), factores, lista de comprobaciones y tu apuesta (simple o combinada) con importe recomendado según tu presupuesto. |
+| ⚽ Partido → Métricas | Las estadísticas de los dos equipos frente a frente, con su puesto y la media de la liga: resultados, goles, 1ª parte, xG estimado, tiros, córners, tarjetas y faltas. Por temporada, casa/fuera, últimos 10 o últimos 5. También rachas, últimos partidos y cara a cara. |
+| ⚽ Partido → Detalle | Nuestras estimaciones comparadas entre sí y con el mercado, marcadores, forma y cara a cara. |
+| ⚽ Partido → Lab | Mueve los goles esperados a mano (por ejemplo, por una baja) y mira cómo cambian las cuotas justas. |
+| 🏆 Liga | Clasificación, mapa de fuerzas y tablas de todos los equipos por métrica (toca una columna para ordenar). |
 | 📝 Diario | Presupuesto, apuestas (se liquidan solas; beneficio y ROI) y pronósticos. |
 | ✅ Fiable | Las pruebas: qué estimación predice mejor, de dónde salen las probabilidades del informe, si la forma o el descanso añaden algo, córners, tarjetas y el backtest de Ambos marcan. |
 
@@ -47,7 +54,13 @@ Ligas: LaLiga, LaLiga 2, Premier League, Bundesliga, Serie A, Ligue 1 y Allsvens
   (el árbitro se sigue enseñando como contexto).
 - **Córners**: probé faltas, tiros y contexto del partido; ninguno mejora al modelo actual. Por eso lo que vale
   de verdad son las cuotas reales donde existen.
-- Fuentes de xG gratuitas (Understat) no están disponibles de forma fiable; por eso no se usan.
+- **xG estimado**: no hay xG gratuito y fiable para estas ligas, así que se calcula con los tiros y los tiros a puerta.
+  No es el xG oficial: no sabe desde dónde se tiró.
+- **1ª parte**: goles esperados del partido por la proporción que se marca antes del descanso en cada liga.
+- **Bet365 por liga** (✅ Fiable): su margen en cada liga y qué habría pasado apostando solo cuando pagaba un 2 % o más
+  sobre la cuota justa del resto del mercado, en dos periodos separados. Con tantas ligas, alguna sale bien por suerte.
+- **Frente al cierre** (📝 Diario): compara tu cuota con el precio justo final en resultado, doble oportunidad y 2.5 goles.
+  Es la señal más rápida de si tus análisis mejoran.
 
 ## Archivos
 
@@ -58,9 +71,11 @@ Ligas: LaLiga, LaLiga 2, Premier League, Bundesliga, Serie A, Ligue 1 y Allsvens
 | `motor_futbol.py` | Descarga de datos y modelo de goles (Poisson + Dixon-Coles) |
 | `modelo_mercado.py` | Rating de mercado y modelo de mercado; mide todo en temporadas de prueba |
 | `estrategias.py` | Córners, tarjetas y backtest de Ambos marcan |
+| `valor.py` | xG estimado, mercados de la 1ª parte y Bet365 liga por liga |
 | `cuotas_api.py` | Cuotas reales de Ambos marcan (the-odds-api.com) y emparejado de nombres de equipos |
 | `comprobar.js` | Prueba la app con los datos nuevos antes de publicarlos |
-| `data.json` | Datos que lee la app (lo genera el robot; no tocar) |
+| `data.json` | Datos comunes que lee la app (lo genera el robot; no tocar) |
+| `partidos/` | Un archivo de partidos por liga; la app descarga solo los que necesita (lo genera el robot) |
 | `cuotas_btts.json` | Cuotas ya pedidas, para no pagarlas dos veces (lo genera el robot) |
 | `historico_btts.json` | Cuotas de Ambos marcan con su resultado, para medir la regla (lo genera el robot) |
 
@@ -82,8 +97,9 @@ Ligas: LaLiga, LaLiga 2, Premier League, Bundesliga, Serie A, Ligue 1 y Allsvens
 - En la app, pestaña **✅ Fiable → Avisos**: descargas que no funcionaron.
 - Si GitHub te escribe diciendo que ha desactivado el robot por inactividad: entra en **Actions** y pulsa **Enable workflow**.
 
-## Añadir otra liga nórdica
+## Añadir o quitar ligas
 
-En `generar_web.py`, dentro de `LIGAS_EXTRA`, añade una línea:
-`"NOR": ("Eliteserien (Noruega)", "Norway"),`
-(también hay `DNK` Dinamarca y `FIN` Finlandia; solo primeras divisiones y sin córners ni tarjetas).
+- Ligas con todas las métricas: `LIGAS`, en `motor_futbol.py`. Ligas de solo goles: `LIGAS_EXTRA`, en `generar_web.py`.
+- Para quitar una, borra su línea. Las temporadas se actualizan solas cada agosto.
+- Las cuotas reales de Ambos marcan y córners solo se piden para las ligas de `LIGAS_API` (`cuotas_api.py`): con todas
+  se agotaría el plan gratuito.

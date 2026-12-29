@@ -33,15 +33,24 @@ CONTEOS = {
                 "lineas_total": [7.5, 8.5, 9.5, 10.5, 11.5], "lineas_equipo": [3.5, 4.5, 5.5, 6.5]},
     "tarjetas": {"nombre": "Tarjetas", "vida_media": 365.0, "k_prior": 10.0,
                  "lineas_total": [2.5, 3.5, 4.5, 5.5, 6.5], "lineas_equipo": [0.5, 1.5, 2.5, 3.5]},
+    "puerta": {"nombre": "Tiros a puerta", "vida_media": 365.0, "k_prior": 3.0,
+               "lineas_total": [6.5, 7.5, 8.5, 9.5, 10.5], "lineas_equipo": [2.5, 3.5, 4.5, 5.5]},
+    "tiros": {"nombre": "Tiros", "vida_media": 365.0, "k_prior": 3.0,
+              "lineas_total": [20.5, 22.5, 24.5, 26.5, 28.5], "lineas_equipo": [8.5, 10.5, 12.5, 14.5]},
+    "faltas": {"nombre": "Faltas", "vida_media": 365.0, "k_prior": 3.0,
+               "lineas_total": [18.5, 20.5, 22.5, 24.5, 26.5], "lineas_equipo": [8.5, 10.5, 12.5, 14.5]},
 }
+COLUMNAS_CONTEO = {"corners": ("hc", "ac"), "puerta": ("hst", "ast"), "tiros": ("hs", "as_"), "faltas": ("hf", "af")}
+TOPES = {"tiros": 40.0, "faltas": 40.0}      # el resto usa TOPE_CONTEO
 TOPE_CONTEO = 15.0
 K_MAX = 1e4                       # dispersión "infinita" = Poisson
 
 
 def columnas_conteo(hist, tipo):
     """Serie (local, visitante) del conteo. Tarjetas = amarillas + rojas."""
-    if tipo == "corners":
-        return hist["hc"].astype(float), hist["ac"].astype(float)
+    if tipo in COLUMNAS_CONTEO:
+        l, v = COLUMNAS_CONTEO[tipo]
+        return hist[l].astype(float), hist[v].astype(float)
     return (hist["hy"] + hist["hr"].fillna(0)).astype(float), (hist["ay"] + hist["ar"].fillna(0)).astype(float)
 
 
@@ -72,7 +81,7 @@ def _predicciones_conteo(hist, tipo, temporadas):
         idx = np.where(sub["temporada"].isin(temporadas) & np.isfinite(d.gl) & np.isfinite(d.gv))[0]
         if len(idx) == 0:
             continue
-        ml, mv = mf.lambdas_walkforward(d, idx, cfg["vida_media"], cfg["k_prior"], tope=TOPE_CONTEO)
+        ml, mv = mf.lambdas_walkforward(d, idx, cfg["vida_media"], cfg["k_prior"], tope=TOPES.get(tipo, TOPE_CONTEO))
         t = sub.iloc[idx][["liga", "temporada", "fecha"]].copy()
         t["yl"], t["yv"], t["ml"], t["mv"] = d.gl[idx], d.gv[idx], ml, mv
         trozos.append(t)
@@ -127,6 +136,7 @@ def evaluar_conteos(hist, temporadas_dev, temporadas_test):
                                 np.r_[dev["ml"], dev["mv"], te["ml"], te["mv"]])
         salida[tipo] = {"nombre": cfg["nombre"], "k_total": round(k_tot_app, 2), "k_lado": round(k_lado_app, 2),
                         "lineas_total": cfg["lineas_total"], "lineas_equipo": cfg["lineas_equipo"],
+                        "tope": TOPES.get(tipo, TOPE_CONTEO),
                         "test": list(temporadas_test), "n_test": int(len(te)),
                         "corr_total": float(np.corrcoef(mu, tot)[0, 1]), "evaluacion": lineas}
     return salida

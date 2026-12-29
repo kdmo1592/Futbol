@@ -7,7 +7,7 @@ No hace falta que lo ejecutes tú.
 
 Qué hace:
   1. Descarga resultados y cuotas de football-data.co.uk
-     (LaLiga, Segunda, Premier, Bundesliga, Serie A, Ligue 1 y Allsvenskan).
+     (las grandes ligas, sus segundas divisiones y las ligas menos seguidas de LIGAS y LIGAS_EXTRA).
   2. Descarga los próximos partidos con sus cuotas.
   3. Calcula las fuerzas de cada equipo (goles, rating de mercado, córners y tarjetas)
      y entrena el modelo de mercado.
@@ -16,7 +16,9 @@ Qué hace:
      partido y comprueba si la forma, el descanso o los tiros añaden algo.
   5. Pide a The Odds API las cuotas de Ambos marcan que football-data no tiene
      (solo si hay clave: secreto ODDSPAPI_KEY) y las archiva con su resultado.
-  6. Escribe data.json, que es lo que lee la app (index.html).
+  6. Estima el xG con los tiros, los mercados de la 1ª parte y mide a Bet365 liga por liga.
+  7. Escribe data.json (lo común) y partidos/<LIGA>.json (los partidos de cada liga, que la
+     app solo descarga cuando hacen falta).
 """
 
 import io
@@ -25,7 +27,9 @@ import os
 import sys
 import time
 import traceback
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -35,6 +39,7 @@ import cuotas_api as ca
 import estrategias as es
 import modelo_mercado as mm
 import motor_futbol as mf
+import valor
 
 # ---------------------------------------------------------------- configuración
 VIDA_MEDIA, K_PRIOR, RHO = 365.0, 3.0, -0.10          # modelo de goles
@@ -42,17 +47,27 @@ TEMPORADAS_PARTIDOS = 3                                # temporadas que viajan a
 TEMPORADAS_ARBITROS = 3                                # temporadas para la media de tarjetas de cada árbitro
 
 # Ligas "extra" de football-data (formato distinto: un archivo con todas las temporadas).
-# Solo existen primeras divisiones. Para añadir otra, añade una línea:
-#   "NOR": ("Eliteserien (Noruega)", "Norway"),
-#   "DNK": ("Superliga (Dinamarca)", "Denmark"),
-#   "FIN": ("Veikkausliiga (Finlandia)", "Finland"),
+# Solo existen primeras divisiones, con resultados y cuotas pero sin tiros, córners ni tarjetas.
+# Para quitar una liga, borra su línea. Para añadir otra: código del archivo, nombre y país.
 LIGAS_EXTRA = {
     "SWE": ("Allsvenskan (Suecia)", "Sweden"),
+    "NOR": ("Eliteserien (Noruega)", "Norway"),
+    "DNK": ("Superliga (Dinamarca)", "Denmark"),
+    "FIN": ("Veikkausliiga (Finlandia)", "Finland"),
+    "IRL": ("Premier Division (Irlanda)", "Ireland"),
+    "POL": ("Ekstraklasa (Polonia)", "Poland"),
+    "ROU": ("Superliga (Rumanía)", "Romania"),
+    "AUT": ("Bundesliga (Austria)", "Austria"),
+    "SWZ": ("Super League (Suiza)", "Switzerland"),
 }
+FUERZAS = {"cor": "corners", "tar": "tarjetas", "pue": "puerta", "tir": "tiros", "fal": "faltas"}
+# football-data publica las horas en hora británica; la app las enseña en hora española
+ZONA_DATOS, ZONA_APP = ZoneInfo("Europe/London"), ZoneInfo("Europe/Madrid")
 URL_EXTRA = "https://www.football-data.co.uk/new/{cod}.csv"
 URL_FIXTURES_EXTRA = "https://www.football-data.co.uk/new_league_fixtures.csv"
 
 SALIDA = Path(__file__).resolve().parent / "data.json"
+CARPETA_PARTIDOS = "partidos"                          # junto a data.json: un archivo por liga
 AQUI = Path(__file__).resolve().parent
 ESTADO_CUOTAS = AQUI / "cuotas_btts.json"              # cuotas ya pedidas (para no pagarlas dos veces)
 HISTORICO_BTTS = AQUI / "historico_btts.json"          # cuotas + resultado, para medir la regla de verdad
@@ -82,7 +97,7 @@ def cargar_extra(descargador, cod):
         raise ValueError(f"formato inesperado, faltan columnas {faltan}")
     df = raw.rename(columns=ren).copy()
     df["temporada"] = df["Season"].map(temporada_codigo)
-    df = df[df["temporada"].isin(mf.TEMPORADAS)].copy()
+    df = df[df["temporada"] >= mf.TEMPORADAS[0]].copy()      # las de año natural van medio año por delante
     df["liga"] = cod
     return df
 
@@ -155,6 +170,23 @@ def _lista(a, dec=4):
     return [_num(v, dec) for v in np.asarray(a, float)]
 
 
+def dia_y_hora(fecha, hora):
+    """(fecha, hora) en España a partir de la hora británica de football-data."""
+    try:
+        h, m = str(hora).split(":")[:2]
+        t = datetime(fecha.year, fecha.month, fecha.day, int(h), int(m), tzinfo=ZONA_DATOS).astimezone(ZONA_APP)
+        return f"{t:%Y-%m-%d}", f"{t:%H:%M}"
+    except (ValueError, TypeError):
+        return f"{fecha:%Y-%m-%d}", texto(hora)
+
+
+def cierre_mil(p1, pou):
+    """Probabilidades justas de cierre en tantos por mil: [local, empate, visitante, más de 2.5]."""
+    if not np.isfinite(p1).all():
+        return None
+    return [int(round(1000 * x)) for x in p1] + [int(round(1000 * pou[0])) if np.isfinite(pou).all() else None]
+
+
 def fuerzas_json(d, aj):
     if aj is None:
         return None
@@ -174,9 +206,9 @@ def primeras_cuotas(salida):
 
 
 def exportar(hist, fx, modelo, errores, hoy, conteos=None, btts=None, derivados=None, variables=None,
-             previas=None, btts_cuotas=None, btts_hist=None):
+             previas=None, btts_cuotas=None, btts_hist=None, extras=None):
     hoy_d = int(np.datetime64(hoy.to_datetime64(), "D").astype(np.int64))
-    ligas, fuerzas, ultimo = [], {}, {}
+    ligas, fuerzas, ultimo, recientes = [], {}, {}, {}
     for cod in mf.LIGAS:
         sub = hist[hist["liga"] == cod].reset_index(drop=True)
         if sub.empty:
@@ -192,25 +224,36 @@ def exportar(hist, fx, modelo, errores, hoy, conteos=None, btts=None, derivados=
         for k, i in d.indice.items():
             equipos[i] = k.split(":", 1)[1]
         fuerzas[cod] = {"equipos": equipos, "gol": fuerzas_json(d, aj_g), "mkt": fuerzas_json(d, aj_m),
-                        "cor": fuerzas_json(d, es.fuerzas_conteo(sub, "corners", corte)),
-                        "tar": fuerzas_json(d, es.fuerzas_conteo(sub, "tarjetas", corte))}
+                        **{c: fuerzas_json(d, es.fuerzas_conteo(sub, tipo, corte)) for c, tipo in FUERZAS.items()}}
         temp = sub["temporada"].max()
-        nombre_t = f"20{temp[:2]}" if cod in LIGAS_EXTRA else f"{temp[:2]}/{temp[2:]}"
+        # liga de año natural = casi todos los partidos de la temporada caen en el mismo año
+        anual = cod in LIGAS_EXTRA and (sub.loc[sub["temporada"] == temp, "fecha"].dt.year == 2000 + int(temp[:2])).all() \
+            and sub.loc[sub["temporada"] == temp, "fecha"].dt.month.min() < 6
+        nombre_t = f"20{temp[:2]}" if anual else f"{temp[:2]}/{temp[2:]}"
+        ult = sub[sub["temporada"].isin(sorted(sub["temporada"].unique())[-2:])]
         ligas.append({"cod": cod, "nombre": mf.LIGAS[cod], "temporada": temp, "temporada_nombre": nombre_t,
+                      "metricas": bool(ult["hc"].notna().mean() > 0.5), "partidos": int((sub["temporada"] == temp).sum()),
                       "equipos_temporada": sorted(set(sub.loc[sub["temporada"] == temp, "local_n"])
                                                   | set(sub.loc[sub["temporada"] == temp, "visitante_n"]))})
         largo = pd.concat([sub[["local_n", "fecha"]].rename(columns={"local_n": "e"}),
                            sub[["visitante_n", "fecha"]].rename(columns={"visitante_n": "e"})])
         ultimo[cod] = {e: f"{f:%Y-%m-%d}" for e, f in largo.groupby("e")["fecha"].max().items()}
+        recientes[cod] = {e: int(n) for e, n in
+                          largo[largo["fecha"] >= hoy - pd.Timedelta(days=365)].groupby("e").size().items()}
 
-    temps = sorted(hist["temporada"].unique())[-TEMPORADAS_PARTIDOS:]
-    rec = hist[hist["temporada"].isin(temps)].sort_values("fecha")
+    # las últimas temporadas DE CADA LIGA (las de año natural van desfasadas)
+    puesto = hist.groupby("liga")["temporada"].transform(lambda s: s.map({t: k for k, t in enumerate(sorted(s.unique(), reverse=True))}))
+    rec = hist[puesto < TEMPORADAS_PARTIDOS].sort_values("fecha")
     tar_l, tar_v = es.columnas_conteo(rec, "tarjetas")
-    rec = rec.assign(tar_l=tar_l, tar_v=tar_v)
+    p1c, pouc = mm.probs_mercado(rec, cierre=True)
+    rec = rec.assign(tar_l=tar_l, tar_v=tar_v, cie=[cierre_mil(a, b) for a, b in zip(p1c, pouc)])
     ent = lambda x: None if pd.isna(x) else int(x)
-    # [liga, fecha, local, visitante, gl, gv, tiros a puerta l, v, temporada, córners l, v, tarjetas l, v]
+    # [liga, fecha, local, visitante, gl, gv, tiros a puerta l, v, temporada, córners l, v, tarjetas l, v,
+    #  tiros l, v, faltas l, v, goles al descanso l, v, rojas l, v, probabilidades de cierre]
+    # Lo nuevo va siempre al final: así la app sigue leyendo los archivos antiguos.
     partidos = [[r.liga, f"{r.fecha:%Y-%m-%d}", r.local_n, r.visitante_n, int(r.gl), int(r.gv),
-                 ent(r.hst), ent(r.ast), r.temporada, ent(r.hc), ent(r.ac), ent(r.tar_l), ent(r.tar_v)]
+                 ent(r.hst), ent(r.ast), r.temporada, ent(r.hc), ent(r.ac), ent(r.tar_l), ent(r.tar_v),
+                 ent(r.hs), ent(r.as_), ent(r.hf), ent(r.af), ent(r.htgl), ent(r.htgv), ent(r.hr), ent(r.ar), r.cie]
                 for r in rec.itertuples()]
 
     # media de tarjetas por árbitro (solo ligas en las que football-data publica el árbitro)
@@ -232,8 +275,10 @@ def exportar(hist, fx, modelo, errores, hoy, conteos=None, btts=None, derivados=
             d = pd.DataFrame([r])
             p1, pou = mm.probs_mercado(d, cierre=False)
             b1, bou = mm.cuotas(d, "b365", 3)[0], mm.cuotas(d, "b365ou", 2)[0]
+            dia_es, hora_es = dia_y_hora(r["fecha"], r.get("hora"))
             proximos.append({
                 "liga": r["liga"], "fecha": f"{r['fecha']:%Y-%m-%d}", "hora": texto(r.get("hora")),
+                "dia_es": dia_es, "hora_es": hora_es,
                 "local": r["local_n"], "visitante": r["visitante_n"], "arbitro": texto(r.get("arbitro")),
                 "mer1x2": _lista(p1[0]) if np.isfinite(p1[0]).all() else None,
                 "merou": _lista(pou[0]) if np.isfinite(pou[0]).all() else None,
@@ -257,14 +302,16 @@ def exportar(hist, fx, modelo, errores, hoy, conteos=None, btts=None, derivados=
                             for r in modelo.metricas.to_dict("records")],
                "info": modelo.info}
 
-    return {"version": 3, "generado": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M UTC"),
+    x = extras or {}
+    return {"version": 4, "generado": pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d %H:%M UTC"),
             "hoy": f"{hoy:%Y-%m-%d}", "datos_hasta": f"{hist['fecha'].max():%Y-%m-%d}",
             "cobertura_proximos": ([f"{fx['fecha'].min():%Y-%m-%d}", f"{fx['fecha'].max():%Y-%m-%d}"]
                                    if len(fx) else None),
             "parametros": {"rho_goles": RHO, "vida_media": VIDA_MEDIA, "k_prior": K_PRIOR,
                            "min_partidos": mf.MIN_PARTIDOS_EQUIPO, "tope_conteo": es.TOPE_CONTEO,
                            "rho_mercado": (derivados or {}).get("rho_mercado", RHO)},
-            "ligas": ligas, "fuerzas": fuerzas, "ultimo_partido": ultimo, "modelo": mod,
+            "ligas": ligas, "fuerzas": fuerzas, "ultimo_partido": ultimo, "recientes": recientes, "modelo": mod,
+            "xg": limpiar(x.get("xg")), "primera_parte": limpiar(x.get("primera_parte")), "bet365": limpiar(x.get("bet365")),
             "conteos": limpiar(conteos), "estrategias": {"btts": limpiar(btts)}, "arbitros": arbitros,
             "derivados": limpiar(derivados), "variables": limpiar(variables),
             "btts_real": limpiar(btts_hist),
@@ -366,6 +413,19 @@ def resumen_historico(historico):
             "desde": historico[0]["fecha"], "hasta": historico[-1]["fecha"]}
 
 
+def escribir(datos, salida):
+    """data.json sin los partidos + un archivo de partidos por liga."""
+    compacto = lambda x: json.dumps(x, ensure_ascii=False, separators=(",", ":"))
+    carpeta = salida.parent / CARPETA_PARTIDOS
+    carpeta.mkdir(exist_ok=True)
+    por_liga = {}
+    for p in datos["partidos"]:
+        por_liga.setdefault(p[0], []).append(p)
+    for cod, filas in por_liga.items():
+        (carpeta / f"{cod}.json").write_text(compacto(filas), encoding="utf-8")
+    salida.write_text(compacto({k: v for k, v in datos.items() if k != "partidos"}), encoding="utf-8")
+
+
 def main(descargador=mf.descargar_csv, salida=SALIDA, hoy=None):
     t0 = time.time()
     hoy = pd.Timestamp(hoy) if hoy is not None else pd.Timestamp.today().normalize()
@@ -413,12 +473,24 @@ def main(descargador=mf.descargar_csv, salida=SALIDA, hoy=None):
         except Exception as e:                          # noqa: BLE001
             errores.append(f"mercados derivados sin evaluar: {e}")
             traceback.print_exc()
+    extras, test = {}, (list(modelo.info["test"]) if modelo is not None and modelo.info
+                        else sorted(hist["temporada"].unique())[-2:])
+    for nombre, f in (("xg", lambda: valor.xg_estimado(hist, test)),
+                      ("primera_parte", lambda: valor.primera_parte(
+                          hist, es.anadir_implicitas(modelo.variables, modelo.inv), test)
+                          if modelo is not None and modelo.variables is not None else None),
+                      ("bet365", lambda: valor.bet365_por_liga(hist, test))):
+        try:
+            extras[nombre] = f()
+        except Exception as e:                          # noqa: BLE001
+            errores.append(f"{nombre} no disponible: {e}")
+            traceback.print_exc()
     previas = primeras_cuotas(salida)
     datos_prev = exportar(hist, fx, modelo, errores, hoy, conteos, btts, derivados, variables, previas)
     cuotas, _res = cuotas_btts(datos_prev["proximos"], hoy, errores)
     btts_hist = resumen_historico(archivar_btts(hist, errores))
-    datos = exportar(hist, fx, modelo, errores, hoy, conteos, btts, derivados, variables, previas, cuotas, btts_hist)
-    Path(salida).write_text(json.dumps(datos, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    datos = exportar(hist, fx, modelo, errores, hoy, conteos, btts, derivados, variables, previas, cuotas, btts_hist, extras)
+    escribir(datos, Path(salida))
     aviso(f"Escrito {salida} ({Path(salida).stat().st_size / 1024:.0f} KB) en {time.time() - t0:.0f} s")
     return datos
 

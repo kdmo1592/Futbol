@@ -9,10 +9,31 @@ const fs = require("fs");
 const html = fs.readFileSync(__dirname + "/index.html", "utf8");
 const codigo = html.match(/<script id="motor">([\s\S]*?)<\/script>/)[1];
 const Motor = new Function("module", codigo + "\nreturn Motor;")({});
-const D = JSON.parse(fs.readFileSync(__dirname + "/data.json", "utf8"));
+const DIR = process.argv[2] || __dirname;            // carpeta con data.json y partidos/ (por defecto, esta)
+const D = JSON.parse(fs.readFileSync(DIR + "/data.json", "utf8"));
 
 const fallos = [], esperados = [];
 const ok = (p) => Number.isFinite(p) && p >= -1e-9 && p <= 1 + 1e-9;
+
+/* cada liga necesita su archivo de partidos, y cada fila tiene que tener sentido */
+let filas = 0;
+for (const l of D.ligas) {
+  let P;
+  try { P = JSON.parse(fs.readFileSync(`${DIR}/partidos/${l.cod}.json`, "utf8")); }
+  catch (e) { fallos.push(`${l.cod}: sin archivo de partidos (${e.message})`); continue; }
+  if (!P.length) fallos.push(`${l.cod}: archivo de partidos vacío`);
+  if (!P.some((p) => p[8] === l.temporada)) fallos.push(`${l.cod}: ningún partido de la temporada ${l.temporada}`);
+  for (const p of P) {
+    filas++;
+    const raro = p.length !== 22 || p[0] !== l.cod || !(p[4] >= 0 && p[5] >= 0) ||
+      (p[17] != null && p[17] > p[4]) || (p[18] != null && p[18] > p[5]) ||
+      (p[21] && Math.abs(p[21][0] + p[21][1] + p[21][2] - 1000) > 3);
+    if (raro) fallos.push(`${l.cod}: fila rara ${JSON.stringify(p)}`);
+  }
+}
+/* las ligas grandes no pueden desaparecer porque un día falle una descarga */
+for (const c of ["SP1", "SP2", "E0", "D1", "I1", "F1"]) if (!D.ligas.some((l) => l.cod === c)) fallos.push(`falta la liga ${c}`);
+console.log(`Ligas: ${D.ligas.length} · partidos: ${filas}`);
 let n = 0;
 for (const f of D.proximos) {
   let a;
@@ -27,11 +48,18 @@ for (const f of D.proximos) {
   for (const m of Motor.mercados(a.M)) if (!ok(m[2])) fallos.push(`${nombre} · ${m[0]} ${m[1]}: ${m[2]}`);
   for (const x of [a.marca.pl, a.marca.pv, a.marca.pb]) if (!ok(x)) fallos.push(`${nombre} · ambos marcan: ${x}`);
   const S = a.selecciones || [];
+  if (a.parte1 && !(a.parte1.s > 0.3 && a.parte1.s < 0.6)) fallos.push(`${nombre} · parte de goles antes del descanso rara: ${a.parte1.s}`);
   if (S.length < 14) fallos.push(`${nombre} · informe con solo ${S.length} selecciones`);
   for (const x of S) if (!ok(x.p)) fallos.push(`${nombre} · informe ${x.mercado} ${x.sel}: ${x.p}`);
   if (S.length >= 3 && Math.abs(S[0].p + S[1].p + S[2].p - 1) > 1e-3) fallos.push(`${nombre} · informe: el 1X2 no suma 1`);
   const pc = Motor.probCombinada(S.filter((x) => x.tipo === "DO" && x.lado === 0 || x.tipo === "BTTS" && x.lado === 1)
     .map((x) => Object.assign({ partido: nombre, lam: a.base.lam, rho: a.base.rho }, x)));
+  const htg = S.filter((x) => x.tipo === "HT" && x.lado === 1 && x.linea === 0.5 || x.tipo === "GOL" && x.lado === 1 && x.linea === 1.5)
+    .map((x) => Object.assign({ partido: nombre, lam: a.base.lam, rho: a.base.rho, parte: a.parte1 && a.parte1.s }, x));
+  if (htg.length === 2) {
+    const j = Motor.probCombinada(htg);
+    if (!ok(j) || j > Math.min(htg[0].p, htg[1].p) + 0.03 || j < htg[0].p * htg[1].p - 0.03) fallos.push(`${nombre} · combinada con 1ª parte: ${j}`);
+  }
   if (!ok(pc)) fallos.push(`${nombre} · combinada: ${pc}`);
   if (f.btts) {
     const b = f.btts;

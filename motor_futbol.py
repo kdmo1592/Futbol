@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import io
 import json
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,10 +31,37 @@ LIGAS = {
     "D1": "Bundesliga",
     "I1": "Serie A",
     "F1": "Ligue 1",
+    # ligas menos seguidas, con el mismo formato de datos (resultados, cuotas y, casi siempre, estadísticas)
+    "E1": "Championship (Inglaterra 2)",
+    "E2": "League One (Inglaterra 3)",
+    "E3": "League Two (Inglaterra 4)",
+    "EC": "National League (Inglaterra 5)",
+    "SC0": "Premiership (Escocia)",
+    "SC1": "Championship (Escocia 2)",
+    "SC2": "League One (Escocia 3)",
+    "SC3": "League Two (Escocia 4)",
+    "D2": "2. Bundesliga (Alemania 2)",
+    "I2": "Serie B (Italia 2)",
+    "F2": "Ligue 2 (Francia 2)",
+    "N1": "Eredivisie (Países Bajos)",
+    "B1": "Pro League (Bélgica)",
+    "P1": "Primeira Liga (Portugal)",
+    "T1": "Süper Lig (Turquía)",
+    "G1": "Super League (Grecia)",
 }
 
 # 1920 y 2021 solo "calientan" los ratings (y 2021 se jugó sin público).
-TEMPORADAS = ["1920", "2021", "2122", "2223", "2324", "2425", "2526", "2627"]
+# Se calculan solas a partir de la fecha: las 8 últimas (la nueva entra en agosto).
+N_TEMPORADAS = 8
+
+
+def temporadas_hasta(hoy=None, n=N_TEMPORADAS):
+    hoy = pd.Timestamp(hoy) if hoy is not None else pd.Timestamp.today()
+    ultima = hoy.year if hoy.month >= 8 else hoy.year - 1
+    return [f"{a % 100:02d}{(a + 1) % 100:02d}" for a in range(ultima - n + 1, ultima + 1)]
+
+
+TEMPORADAS = temporadas_hasta()
 TEMPORADAS_BACKTEST = ["2324", "2425", "2526", "2627"]     # las anteriores calientan el modelo
 
 URL_HISTORICO = "https://www.football-data.co.uk/mmz4281/{t}/{liga}.csv"
@@ -82,13 +111,38 @@ MERCADOS = {
 # 2. DESCARGA Y NORMALIZACIÓN
 # ============================================================
 
+CACHE = Path(__file__).resolve().parent / ".cache_csv"     # temporadas terminadas: no cambian
+
+
+def _bajar(url, timeout, intentos=3):
+    for k in range(intentos):
+        try:
+            r = requests.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code < 500:
+                r.raise_for_status()
+                return r.content
+            error = requests.HTTPError(f"HTTP {r.status_code}")
+        except (requests.ConnectionError, requests.Timeout) as e:
+            error = e
+        time.sleep(2 * (k + 1))
+    raise error
+
+
 def descargar_csv(url, timeout=30):
-    r = requests.get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"})
-    r.raise_for_status()
+    """Descarga un CSV. Los de temporadas ya terminadas se guardan para no pedirlos cada día."""
+    m = re.search(r"/mmz4281/(\d{4})/(\w+)\.csv$", url)
+    guardado = CACHE / f"{m.group(1)}_{m.group(2)}.csv" if m and m.group(1) in TEMPORADAS[:-1] else None
+    if guardado is not None and guardado.exists():
+        contenido = guardado.read_bytes()
+    else:
+        contenido = _bajar(url, timeout)
+        if guardado is not None and b"HomeTeam" in contenido[:2000]:
+            CACHE.mkdir(exist_ok=True)
+            guardado.write_bytes(contenido)
     try:
-        texto = r.content.decode("utf-8-sig")
+        texto = contenido.decode("utf-8-sig")
     except UnicodeDecodeError:
-        texto = r.content.decode("latin1")
+        texto = contenido.decode("latin1")
     return pd.read_csv(io.StringIO(texto), on_bad_lines="skip")
 
 
@@ -133,6 +187,10 @@ def normalizar_historico(raw):
     df = _anadir_cuotas(df, raw)
     df = df.dropna(subset=["fecha", "gl", "gv", "y"]).copy()
     df[["gl", "gv", "y"]] = df[["gl", "gv"]].astype(int).join(df["y"].astype(int))
+
+    # Erratas de la fuente: al descanso no puede haber más goles que al final
+    mal = (df["htgl"] > df["gl"]) | (df["htgv"] > df["gv"])
+    df.loc[mal, ["htgl", "htgv"]] = np.nan
 
     # Coherencia: FTR debe cuadrar con los goles
     y_goles = np.where(df["gl"] > df["gv"], 0, np.where(df["gl"] == df["gv"], 1, 2))
@@ -239,7 +297,8 @@ def construir_datos(sub):
     )
 
 
-def ajustar_fuerzas(d, corte, vida_media, k_prior, n_iter=N_ITER_MAX, tol=1e-6):
+def ajustar_fuerzas(d, corte, vida_media, k_prior, n_iter=N_ITER_MAX, tol=1e-6, inicio=None):
+    """`inicio`: (ataque, defensa) de la fecha anterior; llega a la misma solución en menos vueltas."""
     m = (d.f < corte) & np.isfinite(d.gl) & np.isfinite(d.gv)
     if m.sum() < 30:
         return None
@@ -255,7 +314,7 @@ def ajustar_fuerzas(d, corte, vida_media, k_prior, n_iter=N_ITER_MAX, tol=1e-6):
     def bc(idx, vals):
         return np.bincount(idx, weights=vals, minlength=n)
 
-    att, dfn = np.ones(n), np.ones(n)
+    att, dfn = (np.ones(n), np.ones(n)) if inicio is None else inicio
     for _ in range(n_iter):
         att_ant, dfn_ant = att, dfn
         mu_l = wgl.sum() / (w * att[il] * dfn[iv]).sum()
@@ -289,12 +348,14 @@ def lambdas_walkforward(d, idx_eval, vida_media, k_prior, tope=6.0):
     lam_l = np.full(len(idx_eval), np.nan)
     lam_v = np.full(len(idx_eval), np.nan)
     fechas = d.f[idx_eval]
+    inicio = None
     for corte in np.unique(fechas):
         sel = np.where(fechas == corte)[0]
-        ajuste = ajustar_fuerzas(d, corte, vida_media, k_prior)
+        ajuste = ajustar_fuerzas(d, corte, vida_media, k_prior, inicio=inicio)
         if ajuste is None:
             continue
         att, dfn, mu_l, mu_v, n_juegos = ajuste
+        inicio = (att, dfn)
         i, j = d.il[idx_eval[sel]], d.iv[idx_eval[sel]]
         ok = (n_juegos[i] >= MIN_PARTIDOS_EQUIPO) & (n_juegos[j] >= MIN_PARTIDOS_EQUIPO)
         ll, lv = _lambdas(att, dfn, mu_l, mu_v, i, j, tope)

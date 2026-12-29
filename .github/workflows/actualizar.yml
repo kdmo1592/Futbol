@@ -13,7 +13,7 @@ permissions:
 jobs:
   actualizar:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,6 +22,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - uses: actions/cache@v4        # temporadas ya terminadas: no se vuelven a descargar cada día
+        with:
+          path: .cache_csv
+          key: csv-${{ github.run_id }}
+          restore-keys: csv-
       - run: pip install -r requirements.txt
       - run: python generar_web.py
         env:
@@ -32,6 +37,8 @@ jobs:
         run: |
           git config user.name "robot-futbol"
           git config user.email "robot-futbol@users.noreply.github.com"
-          git add -A data.json cuotas_btts.json historico_btts.json || git add data.json
+          git add -A data.json partidos
+          git add cuotas_btts.json historico_btts.json || true
           git diff --cached --quiet || git commit -m "Datos actualizados $(date -u +%Y-%m-%d)"
+          git pull --rebase -q || true
           git push

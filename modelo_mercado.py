@@ -268,9 +268,13 @@ class ModeloMercado:
             progreso(f"Preparando variables de {len(temporadas)} temporadas…")
         v = self.construir_variables(temporadas, progreso)
         self.variables = v
-        test = temporadas[-2:]
-        val = temporadas[-3]
-        entreno = temporadas[:-3]
+        # una temporada recién empezada (p. ej. solo la liga sueca en marzo) no cuenta como una de las dos de prueba
+        n_test = 2
+        if (v["temporada"] == temporadas[-1]).sum() < 1000 and len(temporadas) >= MIN_TEMPORADAS_ENTRENO + 4:
+            n_test = 3
+        test = temporadas[-n_test:]
+        val = temporadas[-n_test - 1]
+        entreno = temporadas[:-n_test - 1]
         p1c, pouc = probs_mercado(v, cierre=True)
         p1a, poua = probs_mercado(v, cierre=False)
         rng = np.random.default_rng(seed)
